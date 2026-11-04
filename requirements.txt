@@ -1,0 +1,9 @@
+torch
+numpy
+pandas
+openpyxl
+scikit-learn
+tqdm
+tmtools
+umap-learn
+matplotlib

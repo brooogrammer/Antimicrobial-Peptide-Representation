@@ -1,0 +1,8 @@
+{
+  "query": "test_bfbc5a8ac9",
+  "neighbor": "test_a13b51c58a",
+  "query_length": 36,
+  "neighbor_length": 36,
+  "fingerprint_cosine": 0.9669252038002014,
+  "tm_score": 0.6845988529063711
+}
