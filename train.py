@@ -15,7 +15,7 @@ from sklearn.model_selection import train_test_split
 from torch.utils.data import DataLoader, Dataset, Sampler
 
 from models import ContactGANDeepFoldLoss, ContactGANFingerprintNet, clear_diagonal, symmetrize_map
-
+from contact_maps import parse_contact_coordinates, coordinates_to_contact_map
 
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 PDB_DIRECTORY = os.environ.get("PDB_DIRECTORY", "pdbs")
@@ -102,16 +102,10 @@ def parse_contact_coordinates(path: str) -> tuple[str, torch.Tensor] | None:
     return Path(path).stem, torch.tensor(coordinates, dtype=torch.float32)
 
 
-def coordinates_to_contact_map(coordinates: torch.Tensor) -> torch.Tensor:
-    distances = torch.cdist(coordinates, coordinates, p=2)
-    contact_map = (distances <= CONTACT_CUTOFF_ANGSTROM).float()
-    contact_map.fill_diagonal_(0.0)
-    contact_map = F.interpolate(
-        contact_map[None, None],
-        size=(MAP_SIZE, MAP_SIZE),
-        mode="nearest",
+def _training_contact_map(coordinates: torch.Tensor) -> torch.Tensor:
+    return coordinates_to_contact_map(
+        coordinates, MAP_SIZE, CONTACT_CUTOFF_ANGSTROM
     )
-    return clear_diagonal(symmetrize_map(contact_map)).squeeze(0)
 
 
 class ContactDataset(Dataset[ContactMapSample]):
@@ -130,7 +124,7 @@ class ContactDataset(Dataset[ContactMapSample]):
         if parsed is None:
             raise RuntimeError(f"Could not parse {self.paths[index]}")
         name, coordinates = parsed
-        sample = ContactMapSample(index, name, coordinates_to_contact_map(coordinates))
+        sample = ContactMapSample(index, name, _training_contact_map(coordinates))
         self.cache[index] = sample
         return sample
 
@@ -140,12 +134,6 @@ def collate_samples(batch: list[ContactMapSample]) -> list[ContactMapSample]:
 
 
 class DeepFoldPairBatchSampler(Sampler[list[int]]):
-    """Create batches with one known global positive for each anchor.
-
-    The first half contains anchors. The second half contains one positive
-    sampled for each corresponding anchor.
-    """
-
     def __init__(
         self,
         positive_indices: Sequence[np.ndarray],
@@ -238,6 +226,8 @@ def load_tm_labels() -> TMLabels:
 class PositiveGraph:
     lists: list[np.ndarray]
     sets: list[set[int]]
+    global_indices: np.ndarray
+    labels: TMLabels
 
 
 def build_positive_graph(dataset: ContactDataset, labels: TMLabels) -> PositiveGraph:
@@ -259,25 +249,23 @@ def build_positive_graph(dataset: ContactDataset, labels: TMLabels) -> PositiveG
     anchors_with_scores = 0
     anchors_with_positives = 0
 
-    for local_i, global_i in enumerate(global_indices):
+    for global_i in global_indices:
         row = np.asarray(
             labels.scores[int(global_i), global_indices],
             dtype=np.float32,
-        ).copy()
-        known = np.asarray(
-            labels.done[int(global_i), global_indices],
-            dtype=bool,
-        ).copy()
-
-        known[local_i] = False
-        row[~known] = np.nan
+        )
+        known = (
+            labels.done[int(global_i), global_indices].astype(bool)
+            & np.isfinite(row)
+            & (global_indices != global_i)
+        )
 
         known_indices = np.flatnonzero(known)
         if known_indices.size == 0:
             positives = np.empty(0, dtype=np.int64)
         else:
             anchors_with_scores += 1
-            tm_max = float(np.nanmax(row))
+            tm_max = float(row[known_indices].max())
             threshold = POSITIVE_FRACTION * tm_max
             positives = np.flatnonzero(known & (row >= threshold)).astype(np.int64)
 
@@ -296,7 +284,7 @@ def build_positive_graph(dataset: ContactDataset, labels: TMLabels) -> PositiveG
         flush=True,
     )
 
-    return PositiveGraph(positive_lists, positive_sets)
+    return PositiveGraph(positive_lists, positive_sets, global_indices, labels)
 
 
 def batch_masks(
@@ -304,17 +292,21 @@ def batch_masks(
     positive_graph: PositiveGraph,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     count = len(samples)
-    positive = np.zeros((count, count), dtype=bool)
-    for row_index, anchor in enumerate(samples):
-        anchor_positives = positive_graph.sets[anchor.dataset_index]
-        for column_index, candidate in enumerate(samples):
-            if row_index == column_index:
-                continue
-            positive[row_index, column_index] = candidate.dataset_index in anchor_positives
+    local_indices = np.asarray([sample.dataset_index for sample in samples], dtype=np.int64)
+    global_indices = positive_graph.global_indices[local_indices]
+    pairs = np.ix_(global_indices, global_indices)
+    known = (
+        positive_graph.labels.done[pairs].astype(bool)
+        & np.isfinite(positive_graph.labels.scores[pairs])
+        & (global_indices[:, None] != global_indices)
+    )
 
-    diagonal = np.eye(count, dtype=bool)
-    negative = ~positive
-    negative[diagonal] = False
+    positive = np.zeros((count, count), dtype=bool)
+    for row_index, anchor_index in enumerate(local_indices):
+        anchor_positives = positive_graph.sets[anchor_index]
+        for column_index in np.flatnonzero(known[row_index]):
+            positive[row_index, column_index] = local_indices[column_index] in anchor_positives
+    negative = known & ~positive
 
     anchor_mask = np.zeros(count, dtype=bool)
     anchor_mask[: count // 2] = True
@@ -604,4 +596,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-

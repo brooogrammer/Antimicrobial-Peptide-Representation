@@ -10,7 +10,7 @@ import umap
 
 from models import ContactGANFingerprintNet
 from peptide_data import DATASET_FILE, load_sequences
-
+from contact_maps import parse_contact_coordinates, coordinates_to_contact_map
 
 def find_dataset(path):
     candidates = [
@@ -123,11 +123,15 @@ def main():
     maps = []
 
     for i, path in enumerate(pdb_files, start=1):
-        coords = parse_ca_coordinates(path)
-        if coords is None:
+        parsed = parse_contact_coordinates(path)
+
+        if parsed is None:
             continue
 
-        maps.append(build_contact_map(coords, map_size, contact_cutoff))
+        _, coords = parsed
+        maps.append(
+            coordinates_to_contact_map(coords, map_size, contact_cutoff)
+        )
         valid_paths.append(path)
 
         if i % 1000 == 0:

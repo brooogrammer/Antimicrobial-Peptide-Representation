@@ -1,20 +1,3 @@
-"""Retrieval experiment: does the learned fingerprint beat simple baselines?
-
-For each held-out query peptide, three methods pick one neighbor from the same
-candidate pool:
-  1. length       closest peptide length (ties broken at random, seeded)
-  2. contact_map  highest cosine similarity between raw resized contact maps
-  3. fingerprint  highest cosine similarity between learned fingerprints
-The query itself and any candidate with the same sequence are excluded. Each
-chosen pair is scored with TM-align, and the median TM-score is reported.
-
-Queries are the validation split used in train.py (80/20, seed 42). The pool is
-the training split.
-
-Example:
-  python retrieval_eval.py checkpoints_contactgan_deepfold/best.pt \
-      --pdb-directory pdbs --tm-names tm_scores/names.json
-"""
 from __future__ import annotations
 
 import argparse
@@ -32,7 +15,7 @@ from tmtools import tm_align
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from make_tm_scores import parse_longest_chain  # noqa: E402
 from models import ContactGANFingerprintNet, clear_diagonal, symmetrize_map  # noqa: E402
-from train import parse_contact_coordinates  # noqa: E402
+from contact_maps import parse_contact_coordinates, coordinates_to_contact_map
 
 METHODS = ("length", "contact_map", "fingerprint")
 LABELS = {
@@ -45,9 +28,7 @@ _COORDS: list[np.ndarray] = []
 _SEQS: list[str] = []
 
 
-# --------------------------------------------------------------------------- data
 def split_files(pdb_directory: str, names_json: str | None, seed: int):
-    """Reproduce the train/validation split in train.py::main."""
     files = sorted(str(p) for p in Path(pdb_directory).glob("*.pdb"))
     if names_json and Path(names_json).exists():
         known = set(json.loads(Path(names_json).read_text()))
@@ -60,17 +41,12 @@ def split_files(pdb_directory: str, names_json: str | None, seed: int):
 
 
 def load_structure(path: str, map_size: int, cutoff: float):
-    """Same contact-map recipe as train.py (CB, CA for glycine), sized from the checkpoint."""
     contact = parse_contact_coordinates(path)
     structure = parse_longest_chain(Path(path))
     if contact is None or structure is None:
         return None
     _, xyz = contact
-    dist = torch.cdist(xyz, xyz, p=2)
-    cmap = (dist <= cutoff).float()
-    cmap.fill_diagonal_(0.0)
-    cmap = F.interpolate(cmap[None, None], size=(map_size, map_size), mode="nearest")
-    cmap = clear_diagonal(symmetrize_map(cmap)).squeeze(0)  # [1, S, S]
+    cmap = coordinates_to_contact_map(xyz, map_size, cutoff)
     ca, seq = structure
     return cmap.numpy().astype(np.float32), ca, seq
 
@@ -114,18 +90,12 @@ def embed(model, maps: np.ndarray, device: str, batch_size: int = 64) -> np.ndar
     return np.concatenate(out)
 
 
-# ---------------------------------------------------------------------- retrieval
 def l2_rows(x: np.ndarray) -> np.ndarray:
     n = np.linalg.norm(x, axis=1, keepdims=True)
     return x / np.maximum(n, 1e-8)
 
 
 def retrieve(q_len, p_len, q_flat, p_flat, q_fp, p_fp, excluded, seed, chunk=256):
-    """Return {method: (neighbor_index, similarity)} arrays over queries.
-
-    `excluded[i]` is the list of pool indices that must not be picked for query i
-    (same sequence or same id).
-    """
     rng = np.random.default_rng(seed)
     nq, npool = len(q_len), len(p_len)
     p_map = l2_rows(p_flat)
@@ -156,7 +126,6 @@ def retrieve(q_len, p_len, q_flat, p_flat, q_fp, p_fp, excluded, seed, chunk=256
     return result, pool_sizes
 
 
-# ------------------------------------------------------------------------ TM-align
 def _tm_worker(pair):
     qi, pj = pair
     r = tm_align(_COORDS[qi], _COORDS[pj], _SEQS[qi], _SEQS[pj])
@@ -172,7 +141,6 @@ def score_pairs(pairs, workers):
         return pool.map(_tm_worker, pairs, chunksize=64)
 
 
-# ---------------------------------------------------------------------- statistics
 def boot_median_ci(x, rng, reps=2000):
     idx = rng.integers(0, len(x), size=(reps, len(x)))
     med = np.median(x[idx], axis=1)
@@ -235,7 +203,6 @@ def write_outputs(out_dir, rows, paired, n_queries, pool_sizes, map_size):
               f"tied on {p['tie']:.1%}")
 
 
-# --------------------------------------------------------------------- alignment plot
 def plot_alignment(out_dir, qi, pj, qid, pid, q_ca, p_ca, q_seq, p_seq, cos, tm):
     import matplotlib
     matplotlib.use("Agg")
@@ -259,7 +226,6 @@ def plot_alignment(out_dir, qi, pj, qid, pid, q_ca, p_ca, q_seq, p_seq, cos, tm)
         fingerprint_cosine=cos, tm_score=tm), indent=2))
 
 
-# ------------------------------------------------------------------------- main
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("checkpoint")

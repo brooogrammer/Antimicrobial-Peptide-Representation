@@ -221,6 +221,7 @@ __marimo__/
 *.pt
 *.zip
 *.fasta
+*.mp4
 dataset/
 openfold/
 pdbs/

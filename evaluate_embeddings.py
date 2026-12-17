@@ -9,14 +9,9 @@ import torch
 import torch.nn.functional as F
 from tmtools import tm_align
 
-if __package__:
-    from .models import ContactGANFingerprintNet, clear_diagonal, symmetrize_map
-    from .train import parse_contact_coordinates
-    from .make_tm_scores import parse_longest_chain
-else:
-    from models import ContactGANFingerprintNet, clear_diagonal, symmetrize_map
-    from train import parse_contact_coordinates
-    from make_tm_scores import parse_longest_chain
+from models import ContactGANFingerprintNet, clear_diagonal, symmetrize_map
+from make_tm_scores import parse_longest_chain
+from contact_maps import parse_contact_coordinates, coordinates_to_contact_map
 
 try:
     from tqdm import tqdm
@@ -40,24 +35,20 @@ def load_model(checkpoint_path, device):
     model.eval()
     return model, training_config
 
-
 def load_peptide(pdb_path, map_size, cutoff):
-    """Return (contact_map, structure) for one PDB, or None if parsing fails."""
     parsed_contacts = parse_contact_coordinates(str(pdb_path))
     parsed_structure = parse_longest_chain(Path(pdb_path))
+
     if parsed_contacts is None or parsed_structure is None:
         return None
 
     _, coordinates = parsed_contacts
-    distances = torch.cdist(coordinates, coordinates, p=2)
-    contact_map = (distances <= cutoff).float()
-    contact_map.fill_diagonal_(0.0)
-    contact_map = F.interpolate(
-        contact_map[None, None], size=(map_size, map_size), mode="nearest"
-    )
-    contact_map = clear_diagonal(symmetrize_map(contact_map))
-    return contact_map, parsed_structure
 
+    contact_map = coordinates_to_contact_map(
+        coordinates, map_size, cutoff
+    ).unsqueeze(0)
+
+    return contact_map, parsed_structure
 
 def compute_embeddings(model, contact_maps, device, batch_size):
     chunks = []
@@ -70,7 +61,6 @@ def compute_embeddings(model, contact_maps, device, batch_size):
 
 
 def pairwise_tm_matrix(structures):
-    """Symmetric TM-score matrix (mean of both normalizations)."""
     n = len(structures)
     tm = np.eye(n, dtype=np.float64)
     pairs = [(i, j) for i in range(n) for j in range(i + 1, n)]
@@ -84,7 +74,6 @@ def pairwise_tm_matrix(structures):
 
 
 def rank_data(x):
-    """Ranks with ties averaged (1-based)."""
     _, inverse, counts = np.unique(x, return_inverse=True, return_counts=True)
     cumulative = np.cumsum(counts)
     average_rank = (cumulative - counts + 1 + cumulative) / 2.0
@@ -122,7 +111,6 @@ def average_precision(scores, labels):
 
 
 def retrieval_metrics(cos, tm, threshold, ks):
-    """For each query, rank other peptides by cosine and check TM of the results."""
     n = cos.shape[0]
     cos = cos.copy()
     tm_other = tm.copy()
