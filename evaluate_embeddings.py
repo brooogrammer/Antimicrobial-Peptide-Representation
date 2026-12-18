@@ -12,6 +12,7 @@ from tmtools import tm_align
 from models import ContactGANFingerprintNet, clear_diagonal, symmetrize_map
 from make_tm_scores import parse_longest_chain
 from contact_maps import parse_contact_coordinates, coordinates_to_contact_map
+from dataset_manifest import read_split
 
 try:
     from tqdm import tqdm
@@ -143,16 +144,14 @@ def retrieval_metrics(cos, tm, threshold, ks):
     metrics["queries_with_a_similar_partner"] = int(has_positive.sum())
     return metrics
 
-
 def evaluate(checkpoint, pdb_dir, device, max_structures, tm_threshold,
-             batch_size, seed, ks, pairs_csv=None):
+             batch_size, seed, ks, pairs_csv=None, *,
+             manifest_path="dataset_manifest.json"):
     model, training_config = load_model(checkpoint, device)
     map_size = training_config["map_size"]
     cutoff = training_config["contact_cutoff_angstrom"]
 
-    pdb_paths = sorted(Path(pdb_dir).rglob("*.pdb"))
-    if not pdb_paths:
-        raise ValueError(f"No .pdb files found in {pdb_dir}")
+    pdb_paths = read_split(pdb_dir, manifest_path, "test")
     random.Random(seed).shuffle(pdb_paths)
 
     names, contact_maps, structures = [], [], []
@@ -247,6 +246,7 @@ def main():
     parser.add_argument("--output_json", default=None)
     parser.add_argument("--pairs_csv", default=None,
                         help="Optional CSV with every pair's cosine and TM-score.")
+    parser.add_argument("--manifest", default="dataset_manifest.json")
     args = parser.parse_args()
 
     results = evaluate(

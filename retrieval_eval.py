@@ -9,8 +9,8 @@ from pathlib import Path
 import numpy as np
 import torch
 import torch.nn.functional as F
-from sklearn.model_selection import train_test_split
 from tmtools import tm_align
+from dataset_manifest import read_split
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from make_tm_scores import parse_longest_chain  # noqa: E402
@@ -26,19 +26,6 @@ LABELS = {
 
 _COORDS: list[np.ndarray] = []
 _SEQS: list[str] = []
-
-
-def split_files(pdb_directory: str, names_json: str | None, seed: int):
-    files = sorted(str(p) for p in Path(pdb_directory).glob("*.pdb"))
-    if names_json and Path(names_json).exists():
-        known = set(json.loads(Path(names_json).read_text()))
-        files = [f for f in files if Path(f).stem in known]
-    else:
-        print("WARNING: no names.json found. The split may differ from training if the "
-              "PDB folder holds files that were not in the TM-score set.", flush=True)
-    train_files, val_files = train_test_split(files, test_size=0.2, random_state=seed)
-    return train_files, val_files
-
 
 def load_structure(path: str, map_size: int, cutoff: float):
     contact = parse_contact_coordinates(path)
@@ -230,7 +217,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("checkpoint")
     ap.add_argument("--pdb-directory", default="pdbs")
-    ap.add_argument("--tm-names", default="tm_scores/names.json")
+    ap.add_argument("--manifest", default="dataset_manifest.json")
     ap.add_argument("--output-directory", default="retrieval_results")
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--workers", type=int, default=max(1, (mp.cpu_count() or 2) - 1))
@@ -244,15 +231,19 @@ def main():
     model, map_size, cutoff = load_model(args.checkpoint, args.device)
     print(f"Checkpoint map size {map_size}, cutoff {cutoff} A", flush=True)
 
-    train_files, val_files = split_files(args.pdb_directory, args.tm_names, args.seed)
-    if args.max_queries:
-        val_files = val_files[:args.max_queries]
-    print(f"Pool (train): {len(train_files):,}   Queries (validation): {len(val_files):,}", flush=True)
+    train_files = read_split(args.pdb_directory, args.manifest, "train")
+    test_files = read_split(args.pdb_directory, args.manifest, "test")
+    if args.max_queries is not None:
+        test_files = test_files[:args.max_queries]
+    print(
+        f"Pool (train): {len(train_files):,}   Queries (test): {len(test_files):,}",
+        flush=True,
+    )
 
     print("Loading pool...", flush=True)
     p_maps, p_ca, p_seq, p_ids = load_all(train_files, map_size, cutoff)
     print("Loading queries...", flush=True)
-    q_maps, q_ca, q_seq, q_ids = load_all(val_files, map_size, cutoff)
+    q_maps, q_ca, q_seq, q_ids = load_all(test_files, map_size, cutoff)
 
     p_fp = embed(model, p_maps, args.device)
     q_fp = embed(model, q_maps, args.device)

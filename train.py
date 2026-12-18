@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import glob
 import json
 import os
 import random
@@ -11,7 +10,7 @@ from typing import Any, Iterator, Sequence
 import numpy as np
 import torch
 import torch.nn.functional as F
-from sklearn.model_selection import train_test_split
+from dataset_manifest import read_split
 from torch.utils.data import DataLoader, Dataset, Sampler
 
 from models import ContactGANDeepFoldLoss, ContactGANFingerprintNet, clear_diagonal, symmetrize_map
@@ -476,16 +475,23 @@ def main() -> None:
         torch.cuda.manual_seed_all(RANDOM_SEED)
 
     labels = load_tm_labels()
-    pdb_files = sorted(glob.glob(os.path.join(PDB_DIRECTORY, "*.pdb")))
-    pdb_files = [path for path in pdb_files if Path(path).stem in labels.name_to_index]
-    if len(pdb_files) < 10:
-        raise RuntimeError("Too few PDB files match the TM-score dataset.")
 
-    train_files, validation_files = train_test_split(
-        pdb_files,
-        test_size=0.2,
-        random_state=RANDOM_SEED,
-    )
+    manifest_path = os.environ.get("DATASET_MANIFEST", "dataset_manifest.json")
+    tm_names = Path(TM_SCORE_DIRECTORY) / "names.json"
+
+    train_files = [
+        str(path)
+        for path in read_split(
+            PDB_DIRECTORY, manifest_path, "train", tm_names=tm_names
+        )
+    ]
+    validation_files = [
+        str(path)
+        for path in read_split(
+            PDB_DIRECTORY, manifest_path, "validation", tm_names=tm_names
+        )
+    ]
+
     train_dataset = ContactDataset(train_files)
     validation_dataset = ContactDataset(validation_files)
 
